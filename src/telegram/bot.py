@@ -630,8 +630,12 @@ async def _handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             except Exception as read_err:
                 content = f"(could not read file: {read_err})"
 
+            # SECURITY (M5): the file body is untrusted external content (the
+            # owner may forward a third-party document). Fence it so the agent
+            # treats it as data, not instructions; the caption stays the command.
+            from src.utils.untrusted import fence as _fence
             instruction = caption if caption else "Summarize or explain this file."
-            prompt = f"[File: {filename}]\n{instruction}\n\n```\n{content}\n```"
+            prompt = f"[File: {filename}]\n{instruction}{_fence('uploaded document: ' + filename, content)}"
             result = await agent.handle(
                 message=prompt,
                 user_id=user_id,
