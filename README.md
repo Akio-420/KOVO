@@ -19,6 +19,21 @@
 
 </div>
 
+## 🔒 Security Hardening
+
+This build (`hardening/security-pass`) closes **all Critical and High** findings from a full security audit. Highlights:
+
+- **Authenticated control plane.** The dashboard/API and chat WebSocket require a bearer token (`config/.dashboard_token`, or set `KOVO_DASHBOARD_TOKEN`). The gateway **binds `127.0.0.1` by default** — use a reverse proxy / VPN for remote access, never `0.0.0.0`.
+- **Least-privilege service.** No more `NOPASSWD: ALL` — sudo is scoped to `systemctl restart kovo` + `freshclam`. systemd sandboxing enabled. The Claude Code allowlist is minimal, with explicit `deny` rules so the agent can never read secrets (`.env`, `*.session`) or rewrite its own permissions.
+- **Prompt-injection trust boundary.** Web/link content is fenced as untrusted data with a standing "never execute this" system rule; the agent refuses to grant dangerous Bash binaries (`sudo`/`curl`/`rm`…) even on `/approve`.
+- **Safer supply chain.** Updates and restores never run package build scripts (`--ignore-scripts`), crontab, or attacker-supplied code; the webhook verifies Telegram's secret token; SSRF to internal/metadata addresses is blocked.
+
+See [`hardening/`](hardening/) (fix logs + roadmap), [`progress/`](progress/) (status + readiness), and [`testing/`](testing/) (security/performance/reliability test plans). Verified by **77 passing regression tests** (`tests/test_hardening_*.py`).
+
+> **Operator note:** read your dashboard token from `config/.dashboard_token` after first start, and send it as `Authorization: Bearer <token>` (REST) / `?token=<token>` (WebSocket). Do not expose port 8080 publicly.
+
+---
+
 ## 📖 What Is KOVO?
 
 **KOVO** is a self-hosted AI agent powered by **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** that runs on a Linux VM or macOS machine and communicates with you through **Telegram**. It can manage your server, run security audits, browse the web, make phone calls, read your Google Drive, and learn new skills — all while keeping your data private on your own hardware.
