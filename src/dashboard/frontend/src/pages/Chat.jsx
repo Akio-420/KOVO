@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { RefreshCw, Trash2, ArrowDown, MessageSquare } from 'lucide-react'
+import { wsUrl } from '../lib/auth'
 
 function renderMarkdown(text) {
   if (!text) return ''
@@ -127,8 +128,7 @@ export default function Chat() {
 
     function start() {
       if (destroyed) return
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      ws = new WebSocket(`${proto}//${window.location.host}/api/ws/chat`)
+      ws = new WebSocket(wsUrl('/api/ws/chat'))
       wsRef.current = ws
 
       ws.onopen = () => setConnected(true)
