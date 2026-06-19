@@ -19,12 +19,13 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
-
-
-def _tz_today():
-    return datetime.now(_get_tz()).date()
-
 import yaml
+
+# FIX: _tz_today() previously called datetime.now(_get_tz()) but _get_tz was
+# never imported -> NameError at runtime, crashing sub-agent creation
+# (_update_agents_registry) after the agent files were already written. Use the
+# canonical configured-timezone helper instead.
+from src.utils.tz import today as _tz_today
 
 from src.gateway import config as cfg
 from src.tools.claude_cli import call_claude, extract_text, ClaudeCLIError
@@ -203,12 +204,17 @@ class SubAgentRunner:
         force_complexity: Optional[str],
     ) -> dict:
         """Run a sub-agent and return the result."""
-        # Build system prompt from sub-agent's SOUL + tool list
+        # Build system prompt from sub-agent's SOUL + tool list.
+        # SECURITY (C10): carry the standing untrusted-content rule into the
+        # sub-agent prompt too — otherwise the delegation path runs without the
+        # injection guardrail the main agent always has.
+        from src.utils.untrusted import SYSTEM_RULE as _UNTRUSTED_RULE
         tools_block = "\n".join(
             f"- {t}" + (" ✅" if self.tool_registry.is_available(t) else " ❌ (not available)")
             for t in agent.tools
         )
         system_prompt = (
+            f"{_UNTRUSTED_RULE}\n\n"
             f"{agent.soul}\n\n"
             f"## Your Tools\n{tools_block}\n\n"
             f"## Instructions\n"
@@ -219,10 +225,14 @@ class SubAgentRunner:
         model = "sonnet" if (force_complexity or "medium") != "complex" else "opus"
         try:
             loop = asyncio.get_event_loop()
+            # SECURITY/CORRECTNESS: sub-agents run a FRESH Claude session — never
+            # resume the main agent's session_id (a different persona/model would
+            # otherwise write into the owner's conversation history and corrupt
+            # future main-agent context).
             fn = partial(
                 call_claude,
                 message,
-                session_id=session_id,
+                session_id=None,
                 model=model,
                 system_prompt=system_prompt,
                 timeout=cfg.claude_timeout(),
@@ -233,7 +243,7 @@ class SubAgentRunner:
                 "text": text,
                 "model_used": f"claude/{model}",
                 "agent": agent.name,
-                "session_id": response.get("session_id") or session_id,
+                "session_id": response.get("session_id"),
             }
         except ClaudeCLIError as e:
             log.error("Sub-agent %s failed: %s", agent.name, e)

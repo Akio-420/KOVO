@@ -128,7 +128,10 @@ class StructuredStore:
             with self._lock:
                 conn = self._get_conn()
                 cur = conn.execute(sql, params)
-                if sql.strip().upper().startswith("SELECT"):
+                # CORRECTNESS: WITH/CTE read queries (allowed by _is_safe_select)
+                # also return rows — not just statements starting with SELECT.
+                head = sql.strip().upper()
+                if head.startswith("SELECT") or head.startswith("WITH"):
                     return [dict(row) for row in cur.fetchall()]
                 conn.commit()
                 return [{"affected": cur.rowcount}]
@@ -222,9 +225,10 @@ class StructuredStore:
             f"created_at TEXT DEFAULT (datetime('now')))"
         )
         try:
-            conn = self._get_conn()
-            conn.execute(sql)
-            conn.commit()
+            with self._lock:  # RELIABILITY: was bypassing the shared-conn lock
+                conn = self._get_conn()
+                conn.execute(sql)
+                conn.commit()
             log.info("Created custom table: %s", table_name)
             return True
         except Exception as e:
@@ -260,30 +264,34 @@ class StructuredStore:
         model: str | None = None,
     ) -> None:
         """Upsert conversation stats for a given date."""
-        conn = self._get_conn()
         try:
-            existing = self.execute(
-                "SELECT * FROM conversation_stats WHERE date = ?", (date_str,)
-            )
-            if existing:
-                row = existing[0]
-                models = json.loads(row.get("models") or "{}")
-                if model:
-                    models[model] = models.get(model, 0) + 1
-                conn.execute(
-                    "UPDATE conversation_stats "
-                    "SET messages=messages+?, tokens_in=tokens_in+?, "
-                    "tokens_out=tokens_out+?, models=? WHERE date=?",
-                    (messages, tokens_in, tokens_out, json.dumps(models), date_str),
+            # RELIABILITY: the read-modify-write must be atomic under the shared
+            # connection lock, otherwise concurrent chat + heartbeat updates race
+            # (RLock is reentrant, so the inner self.execute is safe).
+            with self._lock:
+                conn = self._get_conn()
+                existing = self.execute(
+                    "SELECT * FROM conversation_stats WHERE date = ?", (date_str,)
                 )
-            else:
-                models = {model: 1} if model else {}
-                conn.execute(
-                    "INSERT INTO conversation_stats (date, messages, tokens_in, tokens_out, models) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (date_str, messages, tokens_in, tokens_out, json.dumps(models)),
-                )
-            conn.commit()
+                if existing:
+                    row = existing[0]
+                    models = json.loads(row.get("models") or "{}")
+                    if model:
+                        models[model] = models.get(model, 0) + 1
+                    conn.execute(
+                        "UPDATE conversation_stats "
+                        "SET messages=messages+?, tokens_in=tokens_in+?, "
+                        "tokens_out=tokens_out+?, models=? WHERE date=?",
+                        (messages, tokens_in, tokens_out, json.dumps(models), date_str),
+                    )
+                else:
+                    models = {model: 1} if model else {}
+                    conn.execute(
+                        "INSERT INTO conversation_stats (date, messages, tokens_in, tokens_out, models) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (date_str, messages, tokens_in, tokens_out, json.dumps(models)),
+                    )
+                conn.commit()
         except Exception as e:
             log.error("increment_conversation_stats failed: %s", e)
 
