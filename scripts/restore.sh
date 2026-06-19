@@ -161,20 +161,26 @@ if [ -d "$STAGE/scripts/experiments" ]; then
 fi
 
 # ─── Restore packages ────────────────────────────────────────────
-info "Reinstalling user-added packages..."
+# SECURITY (C7): a backup archive is untrusted input. Running `pip install`
+# (arbitrary build/lifecycle scripts) or installing a `crontab` (arbitrary
+# scheduled commands) from it was an unauthenticated remote-code-execution /
+# persistence vector. Both are now DISABLED by default.
+#   * crontab restore is removed entirely.
+#   * pip restore runs ONLY when the operator opts in via
+#     KOVO_RESTORE_ALLOW_PIP=1, and then with --ignore-scripts.
 if [ -f "$STAGE/packages/pip_delta.txt" ] && [ -s "$STAGE/packages/pip_delta.txt" ]; then
-    delta_count=$(wc -l < "$STAGE/packages/pip_delta.txt" | tr -d ' ')
-    info "Installing $delta_count user-added Python packages..."
-    "$KOVO_DIR/venv/bin/pip" install -r "$STAGE/packages/pip_delta.txt" -q 2>&1 | tail -3
-    ok "pip: $delta_count packages reinstalled"
-else
-    ok "pip: no user-added packages to install"
+    if [ "${KOVO_RESTORE_ALLOW_PIP:-0}" = "1" ]; then
+        delta_count=$(wc -l < "$STAGE/packages/pip_delta.txt" | tr -d ' ')
+        warn "Installing $delta_count user-added Python packages (--ignore-scripts)..."
+        "$KOVO_DIR/venv/bin/pip" install --ignore-scripts -r "$STAGE/packages/pip_delta.txt" -q 2>&1 | tail -3
+        ok "pip: $delta_count packages reinstalled"
+    else
+        warn "Skipping pip restore (untrusted). Set KOVO_RESTORE_ALLOW_PIP=1 to opt in."
+    fi
 fi
 
-# Restore crontab
-if [ -f "$STAGE/packages/crontab.txt" ] && [ -s "$STAGE/packages/crontab.txt" ]; then
-    crontab "$STAGE/packages/crontab.txt"
-    ok "crontab restored"
+if [ -f "$STAGE/packages/crontab.txt" ]; then
+    warn "Skipping crontab restore — refusing to install scheduled commands from a backup archive."
 fi
 
 # ─── Restore media ───────────────────────────────────────────────

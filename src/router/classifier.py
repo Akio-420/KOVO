@@ -31,22 +31,20 @@ class MessageClassifier:
 
 # ── Keyword sets ──────────────────────────────────────────────────────────────
 
+# PERFORMANCE: Opus (~5x Sonnet cost) is reserved for genuinely heavy reasoning.
+# Removed broad single words that fire on ordinary chat ("api", "query",
+# "database", "plan", "compare", "node", "class", "schema", "bug", "template",
+# "layout", "component") so everyday traffic stays on Sonnet.
 _COMPLEX_KEYWORDS = {
-    # Programming / code
-    "code", "coding", "program", "programming", "script", "scripting",
-    "function", "class", "method", "algorithm", "implement", "implementation",
-    "refactor", "debug", "debugging", "bug", "fix the", "error in",
-    # Languages / web
-    "python", "javascript", "typescript", "html", "css", "sql", "bash",
-    "react", "vue", "angular", "node", "django", "fastapi", "flask",
-    "api", "endpoint", "database", "schema", "query",
-    # Design / content
-    "web design", "ui design", "ux design", "content design", "layout",
-    "stylesheet", "template", "component",
-    # Reasoning / planning
-    "plan", "planning", "architecture", "design the", "research",
-    "analyze", "analyse", "deep dive", "investigate", "compare",
-    "multi-step", "step by step", "walk me through",
+    # Programming / code (specific intents, not bare nouns)
+    "write code", "coding", "programming", "algorithm", "implement",
+    "implementation", "refactor", "debug", "debugging", "fix the bug",
+    "error in", "stack trace", "traceback", "exception in",
+    # Web frameworks (clear engineering context)
+    "django", "fastapi", "flask", "react component", "build an api",
+    # Reasoning / planning (multi-step intents)
+    "architecture", "design the", "research", "deep dive", "investigate",
+    "multi-step", "step by step", "walk me through", "analyze in depth",
 }
 
 _SIMPLE_KEYWORDS = {

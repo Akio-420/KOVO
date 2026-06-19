@@ -11,10 +11,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from src.gateway import config as cfg
+from src.gateway.auth import allowed_cors_origins, ensure_token, require_auth
 from src.gateway.routes import router as api_router
 from src.gateway.setup import router as setup_router
 from src.dashboard.api import router as dashboard_api_router
@@ -202,9 +204,11 @@ async def lifespan(app: FastAPI):
 
     webhook_url = os.environ.get("WEBHOOK_URL", "").strip()
     if webhook_url:
+        from src.gateway.auth import webhook_secret
         await tg_app.initialize()
         await tg_app.bot.set_webhook(
             url=f"{webhook_url}/webhook",
+            secret_token=webhook_secret(),  # SECURITY (H6): verified on each delivery
             allowed_updates=["message", "callback_query"],
         )
         await tg_app.start()
@@ -296,10 +300,34 @@ def _init_phone_tools(agent, tg_app, transcriber=None):
 
 app = FastAPI(title="Kovo Gateway", version="1.0", lifespan=lifespan)
 
-# API routes
+# ── Authentication & CORS (hardening) ─────────────────────────────────────────
+# Ensure a dashboard token exists before any request can be served, and confine
+# cross-origin access to known loopback origins. Combined with the 127.0.0.1
+# default bind, the control plane requires a credential AND is not exposed on
+# the network.
+_DASHBOARD_TOKEN = ensure_token()
+log.info(
+    "Dashboard auth enabled — token at config/.dashboard_token "
+    "(override with KOVO_DASHBOARD_TOKEN). Bind host: %s",
+    cfg.gateway_host(),
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+# API routes.
+#   api_router      → /health (open) + /webhook (gated by Telegram secret token)
+#   setup_router    → first-run config: now requires the dashboard token
+#   dashboard_router→ full control plane: requires the dashboard token
+# The chat WebSocket (/api/ws/chat) enforces the token internally (see dashboard/api.py).
 app.include_router(api_router)
-app.include_router(setup_router)
-app.include_router(dashboard_api_router)
+app.include_router(setup_router, dependencies=[Depends(require_auth)])
+app.include_router(dashboard_api_router, dependencies=[Depends(require_auth)])
 
 # Serve built React SPA — catch-all that serves exact files or falls back to index.html.
 # StaticFiles(html=True) does NOT do SPA fallback; it only serves index.html for directory

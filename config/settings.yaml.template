@@ -26,12 +26,14 @@ telegram_call:
     voice: en-US-AvaMultilingualNeural
 google:
   credentials_file: /opt/kovo/config/google-credentials.json
+  # SECURITY: least-privilege scopes. gmail.modify (read/label/delete) and full
+  # Drive write were narrowed to read-only. Widen per-feature only if needed.
   scopes:
-    - https://www.googleapis.com/auth/drive
-    - https://www.googleapis.com/auth/documents
-    - https://www.googleapis.com/auth/gmail.modify
-    - https://www.googleapis.com/auth/calendar
-    - https://www.googleapis.com/auth/spreadsheets
+    - https://www.googleapis.com/auth/drive.readonly
+    - https://www.googleapis.com/auth/documents.readonly
+    - https://www.googleapis.com/auth/gmail.readonly
+    - https://www.googleapis.com/auth/calendar.readonly
+    - https://www.googleapis.com/auth/spreadsheets.readonly
 heartbeat:
   enabled: false
   quick_interval: 30
@@ -48,12 +50,14 @@ security_audit:
 transcription:
   groq_api_key: ${GROQ_API_KEY}
   whisper_model: base
+# SECURITY (C1): bind to loopback only. For remote access, front Kovo with an
+# authenticating reverse proxy / VPN — never bind 0.0.0.0 directly.
 dashboard:
   port: 3000
-  host: 0.0.0.0
+  host: 127.0.0.1
 gateway:
   port: 8080
-  host: 0.0.0.0
+  host: 127.0.0.1
 memory:
   auto_extract:
     enabled: true

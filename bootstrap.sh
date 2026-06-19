@@ -665,9 +665,23 @@ install_node_and_structure() {
     fi
 
     if [[ "$OS_TYPE" != "Darwin" ]]; then
-        echo "$USER ALL=(ALL) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/kovo > /dev/null
-        sudo chmod 440 /etc/sudoers.d/kovo
-        ok "Sudo NOPASSWD for $USER"
+        # SECURITY (C4): NO blanket `NOPASSWD: ALL`. That made the service user a
+        # root backdoor behind an unauthenticated network service. Grant only the
+        # two exact commands the app legitimately needs without a password:
+        # restarting its own unit and refreshing the security-tool virus DB.
+        cat > /tmp/kovo-sudoers <<SUDOEOF
+# Kovo — least-privilege sudo. Edit with care; validated by visudo.
+$USER ALL=(root) NOPASSWD: /bin/systemctl restart kovo, /usr/bin/systemctl restart kovo
+$USER ALL=(root) NOPASSWD: /usr/bin/freshclam --quiet
+SUDOEOF
+        if sudo visudo -cf /tmp/kovo-sudoers >/dev/null 2>&1; then
+            sudo cp /tmp/kovo-sudoers /etc/sudoers.d/kovo
+            sudo chmod 440 /etc/sudoers.d/kovo
+            ok "Sudo scoped to: systemctl restart kovo, freshclam (no NOPASSWD: ALL)"
+        else
+            warn "Scoped sudoers failed validation — skipping (service restart will need a password)"
+        fi
+        rm -f /tmp/kovo-sudoers
     else
         ok "Sudo: not needed on macOS (user-owned install)"
     fi
@@ -826,33 +840,48 @@ install_configs_and_finish() {
     echo -e "  ${BOLD}${WHITE}Phase 8/8${NC}  ${CYAN}Configuration, Skills & Verification${NC}"
     echo ""
 
-    # ── Claude Code permissions ──────────────────────────────────
-    info "Claude Code permissions..."
+    # ── Claude Code permissions (SECURITY C2/C11/H7) ─────────────
+    # Minimal, read-mostly allowlist. REMOVED the dangerous grants that turned
+    # the agent into a root-capable RCE: sudo, rm, curl, wget, chmod, chown,
+    # apt, docker, kill, systemctl, and the catch-all Edit(*). Added an explicit
+    # deny list so the agent can NEVER read secrets or rewrite its own allowlist,
+    # even if an allow rule is later added. deny overrides allow in Claude Code.
+    info "Claude Code permissions (hardened)..."
     cat > "$KOVO_DIR/.claude/settings.local.json" << EOF
 {
   "permissions": {
+    "deny": [
+      "Read($KOVO_DIR/config/.env)",
+      "Read($KOVO_DIR/config/.env.*)",
+      "Read($KOVO_DIR/config/.dashboard_token)",
+      "Read($KOVO_DIR/config/google-credentials.json)",
+      "Read($KOVO_DIR/config/google-token.json)",
+      "Read($KOVO_DIR/**/*.session)",
+      "Read($KOVO_DIR/.claude/settings.local.json)",
+      "Edit($KOVO_DIR/config/**)",
+      "Edit($KOVO_DIR/.claude/**)",
+      "Bash(sudo *)", "Bash(curl *)", "Bash(wget *)", "Bash(rm *)",
+      "Bash(chmod *)", "Bash(chown *)", "Bash(dd *)", "Bash(mkfs *)"
+    ],
     "allow": [
-      "Bash($KOVO_DIR/venv/bin/pip *)", "Bash($KOVO_DIR/venv/bin/playwright *)",
-      "Bash($KOVO_DIR/venv/bin/python *)", "Bash(apt *)", "Bash(cat *)",
-      "Bash(cd *)", "Bash(chmod *)", "Bash(chown *)", "Bash(cp *)",
-      "Bash(curl *)", "Bash(cut *)", "Bash(date *)", "Bash(df *)",
-      "Bash(diff *)", "Bash(dirname *)", "Bash(docker *)", "Bash(du *)",
-      "Bash(echo *)", "Bash(env *)", "Bash(ffmpeg *)", "Bash(find *)",
-      "Bash(free *)", "Bash(gh *)", "Bash(grep *)", "Bash(head *)",
-      "Bash(hostname *)", "Bash(id *)", "Bash(journalctl *)", "Bash(kill *)",
+      "Bash($KOVO_DIR/venv/bin/pip install *)",
+      "Bash($KOVO_DIR/venv/bin/python *)",
+      "Bash(cat *)", "Bash(cd *)", "Bash(cp *)", "Bash(cut *)",
+      "Bash(date *)", "Bash(df *)", "Bash(diff *)", "Bash(dirname *)",
+      "Bash(du *)", "Bash(echo *)", "Bash(ffmpeg *)", "Bash(grep *)",
+      "Bash(head *)", "Bash(hostname *)", "Bash(id *)", "Bash(journalctl *)",
       "Bash(ln *)", "Bash(ls *)", "Bash(lsof *)", "Bash(mkdir *)",
-      "Bash(mv *)", "Bash(node *)", "Bash(npm *)", "Bash(npx *)",
-      "Bash(ps *)", "Bash(pwd)", "Bash(readlink *)", "Bash(redis-cli *)",
-      "Bash(rm *)", "Bash(sed *)", "Bash(sort *)", "Bash(source *)",
-      "Bash(sudo *)", "Bash(systemctl *)", "Bash(tail *)", "Bash(tar *)",
-      "Bash(tee *)", "Bash(test *)", "Bash(touch *)", "Bash(tr *)",
-      "Bash(uname *)", "Bash(uniq *)", "Bash(wc *)", "Bash(wget *)",
-      "Bash(which *)", "Bash(whoami)", "Bash(xargs *)", "Edit(*)"
+      "Bash(mv *)", "Bash(node *)", "Bash(ps *)", "Bash(pwd)",
+      "Bash(readlink *)", "Bash(sed *)", "Bash(sort *)", "Bash(tail *)",
+      "Bash(tar *)", "Bash(test *)", "Bash(touch *)", "Bash(tr *)",
+      "Bash(uname *)", "Bash(uniq *)", "Bash(wc *)", "Bash(which *)",
+      "Bash(whoami)",
+      "Edit($KOVO_DIR/workspace/**)"
     ]
   }
 }
 EOF
-    ok "Claude Code permissions (61 entries)"
+    ok "Claude Code permissions (hardened: deny secrets + dangerous bins)"
 
     # ── settings.yaml ────────────────────────────────────────────
     info "settings.yaml..."
@@ -886,11 +915,11 @@ telegram_call:
 google:
   credentials_file: $KOVO_DIR/config/google-credentials.json
   scopes:
-    - https://www.googleapis.com/auth/drive
-    - https://www.googleapis.com/auth/documents
-    - https://www.googleapis.com/auth/gmail.modify
-    - https://www.googleapis.com/auth/calendar
-    - https://www.googleapis.com/auth/spreadsheets
+    - https://www.googleapis.com/auth/drive.readonly
+    - https://www.googleapis.com/auth/documents.readonly
+    - https://www.googleapis.com/auth/gmail.readonly
+    - https://www.googleapis.com/auth/calendar.readonly
+    - https://www.googleapis.com/auth/spreadsheets.readonly
 heartbeat:
   enabled: false
   quick_interval: 30
@@ -909,10 +938,10 @@ transcription:
   whisper_model: base
 dashboard:
   port: $DASHBOARD_PORT
-  host: 0.0.0.0
+  host: 127.0.0.1
 gateway:
   port: $GATEWAY_PORT
-  host: 0.0.0.0
+  host: 127.0.0.1
 memory:
   auto_extract:
     enabled: true
@@ -1128,7 +1157,7 @@ LREOF
         <string>uvicorn</string>
         <string>src.gateway.main:app</string>
         <string>--host</string>
-        <string>0.0.0.0</string>
+        <string>127.0.0.1</string>
         <string>--port</string>
         <string>$GATEWAY_PORT</string>
         <string>--log-level</string>
@@ -1167,10 +1196,15 @@ Type=simple
 User=${USER}
 WorkingDirectory=$KOVO_DIR
 EnvironmentFile=$KOVO_DIR/config/.env
-ExecStart=$KOVO_DIR/venv/bin/python -m uvicorn src.gateway.main:app --host 0.0.0.0 --port $GATEWAY_PORT --log-level info
+ExecStart=$KOVO_DIR/venv/bin/python -m uvicorn src.gateway.main:app --host 127.0.0.1 --port $GATEWAY_PORT --log-level info
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=$KOVO_DIR
 StandardOutput=append:$KOVO_DIR/logs/gateway.log
 StandardError=append:$KOVO_DIR/logs/gateway.log
 [Install]

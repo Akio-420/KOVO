@@ -197,14 +197,16 @@ if [ "$MODE" = "apply" ]; then
     fi
 
     if $REQUIREMENTS_CHANGED; then
-        log "Step 6: Installing new dependencies..."
-        "$KOVO_DIR/venv/bin/pip" install -r "$KOVO_DIR/requirements.txt" -q 2>&1 | tail -3
+        log "Step 6: Installing new dependencies (--ignore-scripts)..."
+        # SECURITY (C6): never run package build/lifecycle scripts during an
+        # auto-update — they execute arbitrary code on dependency change.
+        "$KOVO_DIR/venv/bin/pip" install --ignore-scripts -r "$KOVO_DIR/requirements.txt" -q 2>&1 | tail -3
     fi
 
     if $FRONTEND_CHANGED; then
-        log "Step 7: Rebuilding dashboard..."
+        log "Step 7: Rebuilding dashboard (--ignore-scripts)..."
         cd "$KOVO_DIR/src/dashboard/frontend"
-        npm install --silent 2>&1 | tail -1
+        npm install --ignore-scripts --silent 2>&1 | tail -1
         npm run build 2>&1 | tail -3
         cd "$KOVO_DIR"
     fi

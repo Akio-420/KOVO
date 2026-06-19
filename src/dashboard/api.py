@@ -178,6 +178,8 @@ async def create_sub_agent(request: Request, payload: CreateSubAgentRequest):
             purpose=payload.purpose,
         )
         return {"created": True, "name": agent.name}
+    except ValueError as e:  # SECURITY (C3): invalid/traversal name
+        raise HTTPException(422, str(e))
     except Exception as e:
         raise HTTPException(500, str(e))
 
@@ -241,6 +243,8 @@ async def create_skill(request: Request, payload: CreateSkillRequest):
             body=payload.body,
         )
         return {"created": True, "skill": {"name": skill.name, "triggers": skill.triggers}}
+    except ValueError as e:  # SECURITY (C3): invalid/traversal name
+        raise HTTPException(422, str(e))
     except Exception as e:
         raise HTTPException(500, str(e))
 
@@ -283,6 +287,10 @@ async def get_memory_file(request: Request, filename: str):
     memory = _get_memory(request)
     if not memory:
         raise HTTPException(503, "Memory not available")
+    # SECURITY (M2): reject path separators / traversal before building a path.
+    # The sibling /workspace routes already do this; /memory previously did not.
+    if ".." in filename or "/" in filename or "\\" in filename or filename.startswith("."):
+        raise HTTPException(400, "Invalid filename")
     # Allow workspace root files too
     safe_names = {
         "MEMORY.md", "SOUL.md", "USER.md",
@@ -292,6 +300,11 @@ async def get_memory_file(request: Request, filename: str):
         path = memory.workspace / filename
     else:
         path = memory.workspace / "memory" / filename
+    # Defense-in-depth: resolve and confine inside the workspace.
+    try:
+        path.resolve().relative_to(Path(memory.workspace).resolve())
+    except ValueError:
+        raise HTTPException(403, "Path outside workspace")
     if not path.exists():
         raise HTTPException(404, f"File not found: {filename}")
     return {"filename": filename, "content": path.read_text(encoding="utf-8")}
@@ -511,6 +524,7 @@ async def save_settings(payload: SaveSettingsRequest):
 class UpdateEnvRequest(BaseModel):
     key: str
     value: str
+    confirm: bool = False  # SECURITY (H4): required to change ownership keys
 
 
 # Keys that can be written via the dashboard — blocks LD_PRELOAD, PATH, etc.
@@ -522,12 +536,22 @@ _ALLOWED_ENV_KEYS = {
 }
 
 
+# SECURITY (H4): changing these re-roots trust (owner identity, bot identity,
+# update destination) and requires an explicit confirm flag in addition to auth.
+_OWNERSHIP_KEYS = {"OWNER_TELEGRAM_ID", "TELEGRAM_BOT_TOKEN", "WEBHOOK_URL"}
+
+
 @router.post("/env/update")
 async def update_env(payload: UpdateEnvRequest):
     """Update a single .env key-value pair. Creates the key if it doesn't exist."""
     key = payload.key.strip().upper()
     if key not in _ALLOWED_ENV_KEYS:
         raise HTTPException(403, f"Key not allowed: {key}. Only KOVO configuration keys can be set via the dashboard.")
+    if key in _OWNERSHIP_KEYS and not getattr(payload, "confirm", False):
+        raise HTTPException(
+            409,
+            f"Changing {key} re-roots trust (owner/bot/update target). Re-submit with confirm=true.",
+        )
     _env = kovo_dir() / "config" / ".env"
     if not _env.exists():
         _env.write_text(f"{key}={payload.value}\n")
@@ -582,23 +606,11 @@ async def get_env():
     return {"entries": entries}
 
 
-class RevealEnvRequest(BaseModel):
-    key: str
-
-
-@router.post("/env/reveal")
-async def reveal_env(payload: RevealEnvRequest):
-    """Return the actual value of a single .env key. Separated from GET to avoid bulk exposure."""
-    if not _ENV_PATH.exists():
-        raise HTTPException(404, ".env not found")
-    for line in _ENV_PATH.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#") or "=" not in stripped:
-            continue
-        k, _, v = stripped.partition("=")
-        if k.strip() == payload.key:
-            return {"key": payload.key, "value": v.strip()}
-    raise HTTPException(404, f"Key not found: {payload.key}")
+# SECURITY (C5/C9): the POST /env/reveal endpoint was REMOVED. It returned the
+# plaintext value of any secret (bot token, GitHub PAT, Groq key, Telegram API
+# hash, Google creds) and was unauthenticated. Secrets are now write-only via
+# the dashboard: GET /env returns masked values only, and there is no reveal
+# API. Operators who need a value read config/.env on the host.
 
 
 # ── Service controls ──────────────────────────────────────────────────────────
@@ -680,7 +692,16 @@ async def chat_websocket(websocket: WebSocket):
     """
     WebSocket endpoint for the dashboard chat interface.
     Connects to Kovo (user_id=0 for dashboard).
+
+    Hardening: the WebSocket is NOT covered by the router-level HTTP auth
+    dependency, so it enforces the dashboard token itself before accepting the
+    connection. The token is supplied as a `?token=<token>` query parameter.
     """
+    from src.gateway.auth import token_matches
+    if not token_matches(websocket.query_params.get("token", "")):
+        await websocket.close(code=1008)  # policy violation
+        log.warning("Rejected unauthenticated chat WebSocket connection")
+        return
     await websocket.accept()
 
     # Everything after accept() is wrapped so any startup error is logged
@@ -1061,55 +1082,25 @@ async def get_metrics():
         return {}
 
 
-# ── ClawHub ───────────────────────────────────────────────────────────────────
-
-@router.get("/skills/clawhub/search")
-async def clawhub_search(q: str = ""):
-    """Search ClawHub skill marketplace via CLI."""
-    if not shutil.which("clawhub"):
-        return {"error": "clawhub CLI not installed", "results": []}
-    try:
-        out = subprocess.check_output(
-            ["clawhub", "search", q, "--json"],
-            timeout=10,
-        )
-        data = json.loads(out)
-        return {"results": data if isinstance(data, list) else data.get("results", [])}
-    except subprocess.TimeoutExpired:
-        return {"error": "clawhub search timed out", "results": []}
-    except subprocess.CalledProcessError as e:
-        return {"error": f"clawhub error: {e}", "results": []}
-    except Exception as e:
-        return {"error": str(e), "results": []}
-
+# ── ClawHub (DISABLED) ────────────────────────────────────────────────────────
+# SECURITY/maintainability: these endpoints shelled out to a `clawhub` binary
+# that is never shipped or documented, and would install third-party SKILL.md
+# files straight into the agent's system prompt with no provenance or sandbox —
+# a supply-chain / prompt-injection vector. They are disabled. Re-enable only
+# with signed, sandboxed skill provenance.
 
 class _ClawHubInstallReq(BaseModel):
     name: str
 
 
+@router.get("/skills/clawhub/search")
+async def clawhub_search(q: str = ""):
+    return {"error": "ClawHub marketplace is disabled (no provenance/sandboxing).", "results": []}
+
+
 @router.post("/skills/clawhub/install")
 async def clawhub_install(body: _ClawHubInstallReq, request: Request):
-    if not shutil.which("clawhub"):
-        return {"ok": False, "error": "clawhub CLI not installed"}
-    try:
-        subprocess.check_call(
-            ["clawhub", "install", body.name],
-            timeout=30,
-        )
-        # Reload skill registry
-        state = _app_state(request)
-        tg_app = getattr(state, "tg_app", None)
-        if tg_app:
-            skills = tg_app.bot_data.get("skills")
-            if skills and hasattr(skills, "reload"):
-                skills.reload()
-        return {"ok": True}
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "Install timed out"}
-    except subprocess.CalledProcessError as e:
-        return {"ok": False, "error": f"clawhub error: {e}"}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+    raise HTTPException(410, "ClawHub install is disabled — unvetted remote skills are not permitted.")
 
 
 # ── Backup ────────────────────────────────────────────────────────────────────
@@ -1240,15 +1231,36 @@ async def restore_backup(file: UploadFile = File(...)):
         import shutil as _sh
         _sh.copy2(tmp_path, _BACKUP_DIR / file.filename)
 
-        # Validate archive contents BEFORE any extraction
+        # SECURITY (C7/H2): validate every archive member BEFORE extraction.
+        # Previously the check only blocked absolute/traversal paths and src/*.py,
+        # which let an attacker plant packages/crontab.txt (restore.sh ran
+        # `crontab` on it), scripts/*.sh, or .claude/settings.local.json (the
+        # Claude permission allowlist) and then auto-restart to activate them.
+        # Now: reject symlinks/hardlinks/devices, any executable/code or
+        # code-exec payloads, and confine writes to a small data allowlist.
+        _ALLOWED_PREFIXES = ("workspace/", "data/media/", "data/photos/",
+                             "data/documents/", "data/images/", "data/screenshots/",
+                             "data/audio/")
+        _ALLOWED_EXACT = {"manifest.json", "data/kovo.db"}
+        _DENY_SUBSTR = ("crontab", "pip_delta", "settings.local.json")
         import tarfile as _tf_check
         try:
             with _tf_check.open(tmp_path, "r:gz") as check_tar:
                 for member in check_tar.getmembers():
-                    if member.name.startswith("/") or ".." in member.name:
-                        return {"ok": False, "output": f"Rejected: archive contains unsafe path '{member.name}'"}
-                    if member.name.endswith(".py") and member.name.startswith("src/"):
-                        return {"ok": False, "output": f"Rejected: archive contains source code '{member.name}' — use git pull for code updates"}
+                    nm = member.name.lstrip("./")
+                    if member.issym() or member.islnk() or member.isdev():
+                        return {"ok": False, "output": f"Rejected: archive contains a link/device member '{member.name}'"}
+                    if member.name.startswith("/") or ".." in member.name.split("/"):
+                        return {"ok": False, "output": f"Rejected: unsafe path '{member.name}'"}
+                    if nm.endswith((".py", ".sh", ".bash", ".zsh", ".service", ".plist")):
+                        return {"ok": False, "output": f"Rejected: executable/code member '{member.name}' — use signed releases for code"}
+                    if any(d in nm for d in _DENY_SUBSTR):
+                        return {"ok": False, "output": f"Rejected: code-execution/permission member '{member.name}'"}
+                    if member.isdir():
+                        continue
+                    if nm in _ALLOWED_EXACT or any(nm.startswith(p) for p in _ALLOWED_PREFIXES):
+                        continue
+                    return {"ok": False, "output": f"Rejected: member outside the restore allowlist '{member.name}'"}
         except Exception as e:
             return {"ok": False, "output": f"Invalid archive: {e}"}
 
@@ -1281,15 +1293,15 @@ async def restore_backup(file: UploadFile = File(...)):
         except Exception:
             pass
 
-        try:
-            subprocess.Popen(service_restart_cmd(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
-
+        # SECURITY (C7/H2): do NOT auto-restart from attacker-supplied input.
+        # A manual restart is required so planted files cannot be activated
+        # automatically by an upload.
         return {
             "ok": result.returncode == 0,
             "output": result.stdout.strip()[-2000:] if result.stdout else "",
             "manifest": manifest,
+            "restart_required": True,
+            "note": "Restore staged. Review changes, then restart the service manually.",
         }
     except subprocess.TimeoutExpired:
         return {"ok": False, "output": "Restore timed out (5min)."}
@@ -1393,46 +1405,39 @@ async def security_install_tools():
 # ── Security Fix (direct commands) ────────────────────────────────────────────
 
 class SecurityFixRequest(BaseModel):
-    command: str
-    dry_run: bool = False
+    action: str  # SECURITY (H3): a fixed action key, NOT a free-form command
+
+
+# SECURITY (H3): the old endpoint accepted a (prefix-allowlisted) free-form
+# command, which permitted `grep <any-path>` (arbitrary file read incl. secrets)
+# and `sudo apt-get install <pkg>` (root code execution). It is now a closed set
+# of fixed argv templates with NO caller-supplied arguments and NO sudo.
+_SECURITY_ACTIONS: dict[str, list[str]] = {
+    "list_world_writable_tmp": ["find", "/tmp", "-maxdepth", "2", "-type", "f", "-perm", "-002"],
+    "list_shm": ["find", "/dev/shm", "-maxdepth", "2", "-type", "f"],
+    "clamav_version": ["clamscan", "--version"],
+    "chkrootkit_present": ["which", "chkrootkit"],
+    "rkhunter_present": ["which", "rkhunter"],
+}
 
 
 @router.post("/security/fix")
 async def security_fix(payload: SecurityFixRequest):
-    """Run a security fix command. Shell metacharacters are blocked."""
-    import shlex
-
-    # Block shell metacharacters — prevents injection via ;, &&, |, $(), etc.
-    SHELL_METACHARS = set(';|&$`><(){}!')
-    cmd = payload.command.strip()
-
-    if any(ch in cmd for ch in SHELL_METACHARS):
-        return {"ok": False, "output": "Command contains shell metacharacters — blocked for security"}
-
-    ALLOWED_PREFIXES = [
-        "find /tmp", "find /dev/shm",
-        "grep ", "apt list", "apt-get",
-        "systemctl", "clamscan", "sudo chkrootkit",
-        "sudo apt-get", "which ", "echo ",
-    ]
-    if not any(cmd.startswith(pfx) for pfx in ALLOWED_PREFIXES):
-        return {"ok": False, "output": f"Command not allowed: {cmd[:50]}"}
-
+    """Run a fixed, read-only security diagnostic. No free-form commands."""
+    args = _SECURITY_ACTIONS.get(payload.action)
+    if not args:
+        return {
+            "ok": False,
+            "output": f"Unknown action. Allowed: {', '.join(sorted(_SECURITY_ACTIONS))}",
+        }
     try:
-        args = shlex.split(cmd)
-    except ValueError as e:
-        return {"ok": False, "output": f"Invalid command syntax: {e}"}
-
-    try:
-        result = subprocess.run(
-            args, capture_output=True, text=True, timeout=30,
-        )
+        result = subprocess.run(args, capture_output=True, text=True, timeout=30)
         output = (result.stdout.strip() + "\n" + result.stderr.strip()).strip()
-        return {"ok": True, "output": output or "(no output)"}
+        return {"ok": True, "action": payload.action, "output": output or "(no output)"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "output": "Command timed out (30s)"}
     except FileNotFoundError:
-        return {"ok": False, "output": f"Command not found: {args[0]}"}
+        return {"ok": False, "output": f"Tool not installed for action '{payload.action}'"}
     except Exception as e:
         return {"ok": False, "output": f"Error: {e}"}
 

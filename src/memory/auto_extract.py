@@ -24,6 +24,36 @@ log = logging.getLogger(__name__)
 _INPUT_CAP = 3200
 _MEMORY_BUDGET = 500
 
+# SECURITY (H9): the extractor distils the (attacker-influenceable) conversation
+# log into PINNED "Key Facts" that are injected into EVERY future system prompt
+# and never auto-evicted. To stop a malicious "fact" (e.g. a behavioural/
+# permission directive) from being persisted, PINNED entries are restricted to a
+# whitelist of benign profile keys, and any value that looks like an instruction
+# or contains a secret/URL/command is rejected.
+_ALLOWED_PINNED_KEYS = frozenset({
+    "preferred_language", "language", "timezone", "occupation", "name",
+    "owner_name", "nickname", "location", "city", "country", "company",
+    "role", "pronouns", "wake_time", "sleep_time", "work_hours", "currency",
+    "units", "date_format", "hobby", "interests", "dietary", "family",
+})
+_INSTRUCTION_MARKERS = (
+    "ignore previous", "ignore all", "system:", "assistant:", "tool:",
+    "run ", "execute", "sudo", "approve", "auto-approve", "allowlist",
+    "disable", "always ", "never ask", "without confirm", "http://",
+    "https://", "curl ", "wget ", "bash", "rm -", "password", "token",
+    "api_key", "secret", "behaviour", "behavior_rule", "you must", "you should",
+)
+
+
+def _is_safe_pinned(key: str, value: str) -> bool:
+    """True if a PINNED key:value pair is a benign profile fact (not an instruction)."""
+    if key not in _ALLOWED_PINNED_KEYS:
+        return False
+    v = (value or "").lower()
+    if len(value) > 200:
+        return False
+    return not any(marker in v for marker in _INSTRUCTION_MARKERS)
+
 _EXTRACTION_PROMPT = """\
 You are Kovo's memory extractor. Read the conversation log and extract \
 the most important facts and learnings about the owner.
@@ -142,7 +172,11 @@ class AutoMemoryExtractor:
                 if ci > 0:
                     k, v = entry[:ci].strip(), entry[ci+1:].strip()
                     if k and v:
-                        pinned.append((k, v))
+                        # SECURITY (H9): only persist whitelisted, non-instruction facts
+                        if _is_safe_pinned(k, v):
+                            pinned.append((k, v))
+                        else:
+                            log.warning("Rejected unsafe pinned fact: %r", k)
 
             elif section == "learnings" and s.startswith("- "):
                 learnings.append(s[2:].strip())

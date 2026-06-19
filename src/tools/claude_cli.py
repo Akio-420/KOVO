@@ -83,11 +83,65 @@ def _log_permission_grant(pattern: str) -> None:
         log.warning("Failed to write permission grant to daily log: %s", e)
 
 
+# SECURITY (H1/H10/M1): binaries that must NEVER be added to the Bash allowlist
+# via the /approve flow. Previously one owner tap could grant a permanent
+# wildcard like `Bash(sudo *)` / `Bash(bash *)` (any args, forever), scraped
+# from model output — a single-click escalation an injected prompt is
+# incentivised to request. These are hard-denied at grant time regardless of
+# who approves.
+_FORBIDDEN_PERMISSION_BINARIES = frozenset({
+    "sudo", "su", "doas",
+    "bash", "sh", "zsh", "dash", "ksh", "fish",
+    "curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "scp", "ftp", "telnet",
+    "python", "python3", "python2", "pip", "pip3", "node", "npm", "npx", "deno", "bun",
+    "perl", "ruby", "php", "lua", "Rscript",
+    "rm", "rmdir", "dd", "mkfs", "shred", "fdisk", "parted",
+    "chmod", "chown", "chgrp", "mount", "umount", "crontab", "at",
+    "eval", "exec", "env", "xargs", "find", "tee",
+    "systemctl", "service", "launchctl", "kill", "pkill", "killall",
+    "docker", "kubectl", "git",  # too broad to wildcard safely
+})
+
+
+def _binary_from_pattern(pattern: str) -> str | None:
+    """Extract the leading binary name from a `Bash(<cmd> ...)` permission pattern."""
+    if not pattern.startswith("Bash("):
+        return None
+    inner = pattern[5:].rstrip(")").strip()
+    # Strip an absolute path prefix (venv binaries are allowed via exact paths).
+    token = inner.split()[0] if inner else ""
+    base = token.rsplit("/", 1)[-1]
+    base = base.rstrip("*").strip()
+    return base or None
+
+
+def is_permission_allowed_to_grant(pattern: str) -> bool:
+    """Return False if `pattern` must never be auto-granted (dangerous binary)."""
+    if not pattern.startswith("Bash("):
+        return True  # non-Bash grants (e.g. Read/Edit scoping) handled elsewhere
+    binary = _binary_from_pattern(pattern)
+    if not binary:
+        return False
+    return binary.lower() not in _FORBIDDEN_PERMISSION_BINARIES
+
+
 def add_permission(pattern: str) -> bool:
     """
     Add a Bash permission pattern to .claude/settings.local.json.
     Keeps the allow list sorted. Returns True on success.
+
+    SECURITY: refuses to grant dangerous binaries (sudo/bash/curl/rm/...) so a
+    single /approve tap can never escalate the agent to a root-capable wildcard.
     """
+    if not is_permission_allowed_to_grant(pattern):
+        log.warning("REFUSED dangerous permission grant: %s", pattern)
+        if _structured_store is not None:
+            try:
+                cmd = pattern[5:].rstrip(" *)").strip() if pattern.startswith("Bash(") else None
+                _structured_store.log_permission("refused", pattern, cmd)
+            except Exception:
+                pass
+        return False
     try:
         data = json.loads(_SETTINGS_FILE.read_text())
         allow: list = data.setdefault("permissions", {}).setdefault("allow", [])
@@ -131,7 +185,7 @@ def call_claude(
     session_id: str | None = None,
     model: str | None = None,
     system_prompt: str | None = None,
-    timeout: int = 600,
+    timeout: int = 180,  # PERFORMANCE: interactive default lowered from 600s
     files: list[str] | None = None,
 ) -> dict:
     """
@@ -163,6 +217,11 @@ def call_claude(
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                # SECURITY (H7): run inside the workspace, not the install root,
+                # so relative paths and the agent's default working set do not
+                # include config/.env, *.session, or .claude/settings.local.json.
+                # Reads of those are additionally denied via permissions.deny.
+                cwd=str(workspace_path()),
             )
         except subprocess.TimeoutExpired as e:
             raise ClaudeCLIError(f"claude -p timed out after {timeout}s") from e

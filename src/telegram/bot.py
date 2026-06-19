@@ -421,6 +421,11 @@ async def _handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         elif force_model == "opus":
             force_complexity = "complex"
 
+        # SECURITY (C10/M5): track whether this turn ingested untrusted external
+        # content, and fence all such content so the agent treats it as data.
+        from src.utils.untrusted import fence as _fence
+        untrusted_ingested = False
+
         # ── Auto web search for current-info questions ──────────────
         _SEARCH_KW = {"weather", "news", "price", "stock", "score",
                        "latest", "current", "trending", "today",
@@ -435,7 +440,8 @@ async def _handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 results = await loop.run_in_executor(None, search, message_text, 5)
                 if results and not results[0].get("error"):
                     formatted = format_results(results)
-                    message_text += f"\n\n--- Web Search Results ---\n{formatted}"
+                    message_text += _fence("web search results", formatted)
+                    untrusted_ingested = True
                     log.info("Auto-search: %d results for: %s", len(results), message_text[:60])
             except Exception as e:
                 log.debug("Auto-search failed: %s", e)
@@ -449,7 +455,8 @@ async def _handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     page = extract_sync(url, max_chars=3000)
                     if page.get("content") and len(page["content"]) > 50:
                         title = page.get("title") or url
-                        message_text += f"\n\n--- Content from: {title} ---\n{page['content']}"
+                        message_text += _fence(f"web page: {title}", page["content"])
+                        untrusted_ingested = True
                 except Exception as e:
                     log.debug("link_reader failed for %s: %s", url, e)
 
@@ -486,6 +493,15 @@ async def _handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         model_used = result.get("model_used", "?")
         agent_used = result.get("agent", "kovo")
         log.info("user=%s agent=%s model=%s len=%d", user_id, agent_used, model_used, len(response_text))
+
+        # SECURITY (M6): if this turn ingested untrusted external content, do NOT
+        # let the model's reply trigger real-world side effects (phone calls,
+        # scheduled reminders). An injected page could otherwise make the agent
+        # call the owner with a vishing script or plant a recurring trigger.
+        if untrusted_ingested and (_CALL_RE.search(response_text) or _REMINDER_RE.search(response_text)):
+            log.warning("Suppressing MAKE_CALL/SET_REMINDER tags — turn ingested untrusted content")
+            response_text = _CALL_RE.sub("", response_text)
+            response_text = _REMINDER_RE.sub("", response_text)
 
         # Handle any [SEND_IMAGE: ...] or [SET_REMINDER: ...] tags
         response_text = await _handle_image_tags(update, response_text)

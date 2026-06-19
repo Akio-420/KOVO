@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 from datetime import datetime
 from pathlib import Path
 from src.utils.platform import kovo_dir
@@ -57,12 +58,45 @@ CREATE TABLE IF NOT EXISTS conversation_stats (
 """
 
 
+# SECURITY (M7): LLM-generated SQL is validated before execution. The old guard
+# only checked startswith("SELECT") after rstrip(";"), which allowed stacked
+# statements, comments, and mutations. This enforces a single read-only SELECT.
+_FORBIDDEN_SQL_TOKENS = (
+    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE",
+    "ATTACH", "DETACH", "PRAGMA", "VACUUM", "REINDEX", "TRIGGER", "GRANT",
+)
+
+
+def _is_safe_select(sql: str) -> tuple[bool, str]:
+    """Return (ok, reason). Allow exactly one read-only SELECT/CTE statement."""
+    if not sql:
+        return False, "empty query"
+    if ";" in sql.rstrip(";"):
+        return False, "multiple statements are not allowed"
+    if "--" in sql or "/*" in sql:
+        return False, "SQL comments are not allowed"
+    upper = sql.upper().lstrip("( \n\t")
+    if not (upper.startswith("SELECT") or upper.startswith("WITH")):
+        return False, "only SELECT/WITH queries are allowed"
+    # Word-boundary check for mutating keywords anywhere in the statement.
+    import re as _re
+    for tok in _FORBIDDEN_SQL_TOKENS:
+        if _re.search(rf"\b{tok}\b", upper):
+            return False, f"keyword {tok} is not allowed"
+    return True, "ok"
+
+
 class StructuredStore:
     """SQLite store with WAL mode, 4 system tables, and natural-language SELECT queries."""
 
     def __init__(self, db_path: Path = _DB_PATH):
         self.db_path = db_path
         self._conn: sqlite3.Connection | None = None
+        # RELIABILITY: the single shared connection is used from the event-loop
+        # thread AND executor threads (heartbeat, auto-extract, dashboard). Serialise
+        # access so concurrent execute/commit cannot interleave and corrupt cursor
+        # state. RLock so nested helper calls on the same thread don't deadlock.
+        self._lock = threading.RLock()
         self._init()
 
     # ── Init ──────────────────────────────────────────────────────────────
@@ -91,12 +125,13 @@ class StructuredStore:
         INSERT/UPDATE/DELETE returns [{"affected": rowcount}].
         """
         try:
-            conn = self._get_conn()
-            cur = conn.execute(sql, params)
-            if sql.strip().upper().startswith("SELECT"):
-                return [dict(row) for row in cur.fetchall()]
-            conn.commit()
-            return [{"affected": cur.rowcount}]
+            with self._lock:
+                conn = self._get_conn()
+                cur = conn.execute(sql, params)
+                if sql.strip().upper().startswith("SELECT"):
+                    return [dict(row) for row in cur.fetchall()]
+                conn.commit()
+                return [{"affected": cur.rowcount}]
         except Exception as e:
             log.error("execute failed: %s | SQL: %s", e, sql[:200])
             raise
@@ -107,10 +142,11 @@ class StructuredStore:
         placeholders = ", ".join("?" for _ in data)
         sql = f"INSERT OR IGNORE INTO {table} ({cols}) VALUES ({placeholders})"
         try:
-            conn = self._get_conn()
-            cur = conn.execute(sql, tuple(data.values()))
-            conn.commit()
-            return cur.lastrowid or 0
+            with self._lock:
+                conn = self._get_conn()
+                cur = conn.execute(sql, tuple(data.values()))
+                conn.commit()
+                return cur.lastrowid or 0
         except Exception as e:
             log.error("insert into %s failed: %s", table, e)
             return 0
@@ -131,9 +167,11 @@ class StructuredStore:
         try:
             from src.tools.claude_cli import call_claude, extract_text
             response = call_claude(prompt, model="haiku")
-            sql = extract_text(response).strip().rstrip(";")
-            if not sql.upper().startswith("SELECT"):
-                return "❌ Only SELECT queries are allowed."
+            sql = extract_text(response).strip().rstrip(";").strip()
+            ok, reason = _is_safe_select(sql)
+            if not ok:
+                log.warning("natural_query rejected SQL (%s): %s", reason, sql[:120])
+                return f"❌ Query rejected: {reason}"
             rows = self.execute(sql)
             if not rows:
                 return "No results found."

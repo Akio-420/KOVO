@@ -103,6 +103,8 @@ class SubAgentRunner:
         purpose: str = "",
     ) -> SubAgentDef:
         """Create a new sub-agent on disk and register it."""
+        from src.utils.names import sanitize_name
+        name = sanitize_name(name)  # SECURITY (C3): traversal-proof identifier
         agent_dir = self.workspace_dir / "agents" / name
         agent_dir.mkdir(parents=True, exist_ok=True)
         (agent_dir / "memory").mkdir(parents=True, exist_ok=True)

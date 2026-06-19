@@ -31,6 +31,8 @@ class SkillCreator:
         Write a new SKILL.md and register it.
         Overwrites if the skill already exists.
         """
+        from src.utils.names import sanitize_name
+        name = sanitize_name(name)  # SECURITY (C3): traversal-proof identifier
         skill_dir = self.skills_dir / name
         skill_dir.mkdir(parents=True, exist_ok=True)
 
@@ -54,6 +56,8 @@ class SkillCreator:
 
     def delete(self, name: str) -> bool:
         """Delete a skill directory and reload the registry."""
+        from src.utils.names import sanitize_name
+        name = sanitize_name(name)  # SECURITY (C3)
         skill_dir = self.skills_dir / name
         if not skill_dir.exists():
             return False

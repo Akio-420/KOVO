@@ -7,10 +7,20 @@ Type=simple
 User=esam
 WorkingDirectory=/opt/kovo
 EnvironmentFile=/opt/kovo/config/.env
-ExecStart=/opt/kovo/venv/bin/python -m uvicorn src.gateway.main:app --host 0.0.0.0 --port 8080 --log-level info
+# SECURITY (C1): bind loopback only. Use a reverse proxy / VPN for remote access.
+ExecStart=/opt/kovo/venv/bin/python -m uvicorn src.gateway.main:app --host 127.0.0.1 --port 8080 --log-level info
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
+# SECURITY (hardening): systemd sandboxing — least privilege for the service.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/kovo
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
 StandardOutput=append:/opt/kovo/logs/gateway.log
 StandardError=append:/opt/kovo/logs/gateway.log
 [Install]

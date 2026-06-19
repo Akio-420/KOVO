@@ -25,13 +25,16 @@ def extract_sync(url: str, max_chars: int = 4000) -> dict:
     except ImportError:
         return {"title": "", "url": url, "content": "(beautifulsoup4 not installed)"}
 
+    # SECURITY (H11): block SSRF to internal/metadata addresses and validate
+    # every redirect hop before fetching.
+    from src.utils.net_guard import is_safe_url, safe_get
+    ok, reason = is_safe_url(url)
+    if not ok:
+        log.warning("link_reader: refused unsafe URL %s (%s)", url, reason)
+        return {"title": "", "url": url, "content": f"(refused: {reason})"}
+
     try:
-        resp = httpx.get(
-            url,
-            follow_redirects=True,
-            timeout=15,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; KovoBot/1.0)"},
-        )
+        resp = safe_get(url, timeout=15)
         resp.raise_for_status()
     except Exception as e:
         log.warning("link_reader: fetch failed for %s: %s", url, e)

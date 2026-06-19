@@ -218,7 +218,15 @@ class HeartbeatScheduler:
                         mp3 = str(audio_dir / f"reminder_{rid}.mp3")
                         await agent.tts.speak(msg[:500], mp3)
                         try:
-                            await agent.caller.call(user_id, mp3, timeout=30)
+                            # FIX: TelegramCaller defines call_user(...), not call(...).
+                            # The old agent.caller.call(...) always raised AttributeError,
+                            # so reminder voice calls never worked (silent fallback only).
+                            await agent.caller.call_user(
+                                user_id=user_id,
+                                audio_path=mp3,
+                                tg_bot=self._tg_bot,
+                                bot_chat_id=user_id,
+                            )
                         except Exception as call_err:
                             log.warning("Reminder #%d call failed, sending voice msg: %s", rid, call_err)
                             if self._tg_bot:

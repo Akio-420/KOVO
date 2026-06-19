@@ -133,6 +133,10 @@ class KovoAgent:
         parts: list[str] = []
         conditional_loaded = 0  # tracks how many optional sections were added
 
+        # ── Always: untrusted-content trust boundary (SECURITY C10) ───────
+        from src.utils.untrusted import SYSTEM_RULE as _UNTRUSTED_RULE
+        parts.append(_UNTRUSTED_RULE)
+
         # ── Always: core identity files (~300 tokens) ─────────────────────
         soul = self.memory.soul()
         if soul:
