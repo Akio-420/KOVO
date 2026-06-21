@@ -40,6 +40,7 @@ No **major failures** remain: all Critical + High fixed, 108 tests pass, dashboa
 | F-4 | Backup staging `0700` + encryption | M | Deferred — covered by P-2 |
 | F-5 | Smarter sub-agent delegation (scoring + stopword filtering) | M | Improvement — current greedy match degrades with many agents |
 | F-6 | Persist `_sessions`/topic counters across restarts | S | Improvement |
+| F-7 | **Bash file-read utils can escape the workspace** (`Bash(cat/grep/head *)` could read parent-dir secrets if the model attempted it) — enable Claude Code sandbox mode for Bash / `--add-dir` / drop broad read utils | M | Deferred — layer-1 (model refusal) + Read-tool cwd confinement hold; validated in `testing/agent-test-results.md` |
 | Note | Allowlist interpreter grants (`node`/`python`/`sed`/`tar`) | — | Accepted residual — intended agent capability; deny-list blocks *granting* dangerous bins + secret reads |
 | Note | API restore is **data-only**; full restore (config/secrets) is CLI `restore.sh` on the host | — | By-design (post-C7); do not loosen |
 
