@@ -62,6 +62,17 @@ def _get_memory(request: Request):
     return None
 
 
+def _get_bot_data(request: Request, key: str):
+    """Resolve a shared dependency from tg_app.bot_data OR app.state (local mode)."""
+    state = _app_state(request)
+    tg_app = getattr(state, "tg_app", None)
+    if tg_app:
+        v = tg_app.bot_data.get(key)
+        if v is not None:
+            return v
+    return getattr(state, key, None)
+
+
 # ── Status / Overview ─────────────────────────────────────────────────────────
 
 @router.get("/status")
@@ -74,18 +85,20 @@ async def get_status(request: Request):
         ollama_ok = False
 
     tg_app = getattr(state, "tg_app", None)
-    bot_data = tg_app.bot_data if tg_app else {}
 
-    skills = bot_data.get("skills")
-    heartbeat = bot_data.get("heartbeat")
+    skills = _get_bot_data(request, "skills")
+    heartbeat = _get_bot_data(request, "heartbeat")
     tool_registry = getattr(state, "tool_registry", None)
     sub_agent_runner = getattr(state, "sub_agent_runner", None)
+    agent = getattr(state, "agent", None)
 
     return {
         "status": "ok",
         "version": _KOVO_VERSION,
         "ollama": ollama_ok,
         "telegram": bool(tg_app),
+        "mode": "telegram" if tg_app else ("local" if agent else "dashboard-only"),
+        "agent_ready": bool(agent),
         "heartbeat_running": bool(heartbeat and heartbeat._started),
         "sub_agent_count": len(sub_agent_runner.all()) if sub_agent_runner else 0,
         "skill_count": len(skills.all()) if skills else 0,
@@ -188,9 +201,7 @@ async def create_sub_agent(request: Request, payload: CreateSubAgentRequest):
 
 @router.get("/skills")
 async def get_skills(request: Request):
-    state = _app_state(request)
-    tg_app = getattr(state, "tg_app", None)
-    skills_reg = tg_app.bot_data.get("skills") if tg_app else None
+    skills_reg = _get_bot_data(request, "skills")
     if not skills_reg:
         return {"skills": []}
     return {
@@ -210,9 +221,7 @@ async def get_skills(request: Request):
 @router.post("/skills/reload")
 async def reload_skills(request: Request):
     """Reload skill registry from disk without restarting the service."""
-    state = _app_state(request)
-    tg_app = getattr(state, "tg_app", None)
-    skills_reg = tg_app.bot_data.get("skills") if tg_app else None
+    skills_reg = _get_bot_data(request, "skills")
     if not skills_reg:
         return {"ok": False, "error": "skill registry not available"}
     skills_reg.reload()
@@ -229,9 +238,7 @@ class CreateSkillRequest(BaseModel):
 
 @router.post("/skills")
 async def create_skill(request: Request, payload: CreateSkillRequest):
-    state = _app_state(request)
-    tg_app = getattr(state, "tg_app", None)
-    creator = tg_app.bot_data.get("creator") if tg_app else None
+    creator = _get_bot_data(request, "creator")
     if not creator:
         raise HTTPException(503, "Skill creator not available")
     try:
@@ -251,9 +258,7 @@ async def create_skill(request: Request, payload: CreateSkillRequest):
 
 @router.delete("/skills/{name}")
 async def delete_skill(request: Request, name: str):
-    state = _app_state(request)
-    tg_app = getattr(state, "tg_app", None)
-    creator = tg_app.bot_data.get("creator") if tg_app else None
+    creator = _get_bot_data(request, "creator")
     if not creator:
         raise HTTPException(503, "Skill creator not available")
     deleted = creator.delete(name)

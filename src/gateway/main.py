@@ -154,15 +154,41 @@ async def lifespan(app: FastAPI):
         log.info("Onboarding: first-run setup will begin when the owner sends a message")
 
     if not _telegram_ok:
-        app.state.tg_app = None
-        app.state.heartbeat = None
-        app.state.agent = None
-        app.state.tool_registry = None
-        app.state.sub_agent_runner = None
-        app.state.ollama = None
-        log.info("Dashboard available at /dashboard — configure .env and restart to enable Telegram")
+        # LOCAL AGENT MODE: no Telegram token configured. Still wire the full
+        # agent (memory, tools, sub-agents, skills) so the dashboard chat is a
+        # live local-first interface. Skip the Telegram bot, phone tools, and
+        # the Telegram-dependent heartbeat.
+        log.info("Starting in LOCAL AGENT MODE (no Telegram) — dashboard chat is live")
+        try:
+            deps = _build_deps()
+            from src.tools.storage import StorageManager
+            storage = StorageManager()
+            app.state.storage = storage
+            app.state.reminders = deps.get("reminders")
+            app.state.ollama = deps["ollama"]
+            app.state.memory = deps["memory"]
+            app.state.store = deps["store"]
+            app.state.auto_extractor = deps["auto_extractor"]
+            app.state.agent = deps["agent"]
+            app.state.tool_registry = deps["tool_registry"]
+            app.state.sub_agent_runner = deps["sub_agent_runner"]
+            app.state.skills = deps["skills"]
+            app.state.creator = deps["creator"]
+            app.state.tg_app = None
+            app.state.heartbeat = None
+            log.info("Kovo LOCAL MODE ready (%d sub-agents, %d skills, %d tools) — chat at /dashboard",
+                     len(deps["sub_agent_runner"].all()), len(deps["skills"].all()),
+                     len(deps["tool_registry"].all()))
+        except Exception as e:
+            log.error("Local agent mode init failed: %s — falling back to dashboard-only", e, exc_info=True)
+            app.state.tg_app = None
+            app.state.heartbeat = None
+            app.state.agent = None
+            app.state.tool_registry = None
+            app.state.sub_agent_runner = None
+            app.state.ollama = None
         yield
-        log.info("Shutting down (dashboard-only mode)")
+        log.info("Shutting down (local agent mode)")
         return
 
     deps = _build_deps()
